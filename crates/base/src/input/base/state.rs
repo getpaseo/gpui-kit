@@ -1337,6 +1337,37 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Start an undo group: edits made until the matching [`end_undo_group`], typing and
+    /// IME commits included, undo and redo as one step.
+    ///
+    /// Calls nest and only the outermost pair makes the step. Undo restores the selections
+    /// from when the group opened and redo those from when it closed. Undo and redo close
+    /// an open group first, and a later `end_undo_group` with nothing open does nothing.
+    ///
+    /// [`end_undo_group`]: Self::end_undo_group
+    pub fn begin_undo_group(&mut self) {
+        let selections = self.selections.iter().copied().collect();
+        self.undo_manager.begin_group(selections);
+    }
+
+    /// End the group started by the matching [`begin_undo_group`](Self::begin_undo_group).
+    pub fn end_undo_group(&mut self) {
+        let selections = self.selections.iter().copied().collect();
+        self.undo_manager.end_group(selections);
+    }
+
+    /// Perform `f` without recording undo history or clearing existing undo entries.
+    ///
+    /// Commits any open undo transaction before running `f`, matching [`set_value`](Self::set_value)
+    /// and history replay.
+    pub fn with_undo_ignored<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let was_ignoring = self.undo_manager.is_ignoring();
+        self.undo_manager.set_ignoring(true);
+        let result = f(self);
+        self.undo_manager.set_ignoring(was_ignoring);
+        result
+    }
+
     /// Perform `f` with the user-facing edit restrictions lifted.
     ///
     /// The `disabled` and `readonly` modes only reject the changes made by the
@@ -4713,8 +4744,12 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.ime_marked_range = None;
-        self.undo_manager.commit_transaction();
+        let had_marked_range = self.ime_marked_range.take().is_some();
+        // Only a composition has a transaction to close. Platforms also send this
+        // without one, and committing then would close a group the host opened.
+        if had_marked_range {
+            self.undo_manager.commit_transaction();
+        }
         // Unmarking keeps the preedit as committed text, which marked edits
         // never reported. Android keyboards compose every word and often end
         // with only this call (hiding the keyboard, moving the caret).
