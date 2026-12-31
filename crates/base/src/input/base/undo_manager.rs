@@ -428,12 +428,12 @@ impl UndoManager {
             let mut next_changes = tx.changes.clone();
             let mut ok = true;
             for change in next_changes.iter_mut() {
-                if change.old_range.end <= redo_edit.start {
+                if change.old_range.start >= redo_edit.end {
+                    *change = change.shifted(delta);
+                } else if change.old_range.end <= redo_edit.start {
                     let change_delta =
                         change.new_range.len() as isize - change.old_range.len() as isize;
                     redo_edit = shift_range(&redo_edit, change_delta);
-                } else if change.old_range.start >= redo_edit.end {
-                    *change = change.shifted(delta);
                 } else {
                     ok = false;
                     break;
