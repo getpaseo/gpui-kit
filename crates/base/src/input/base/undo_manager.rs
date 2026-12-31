@@ -354,65 +354,101 @@ impl UndoManager {
     /// Rebases retained undo and redo transactions across an unrecorded edit so
     /// subsequent Undo/Redo replays still address the right bytes.
     ///
-    /// Changes strictly before `edit.start` keep their offsets; changes strictly
-    /// at or after `edit.end` shift by `new_len - edit.len()`. If any transaction
-    /// overlaps `edit`, that transaction and newer entries are truncated (and redo
-    /// history is cleared) instead of corrupting unrelated text on replay.
+    /// Translates `edit` backward through each undo transaction (and forward through
+    /// each redo transaction) in replay order so multi-step histories stay consistent.
+    /// Entries strictly before the translated edit keep their offsets; entries strictly
+    /// at or after shift by `new_len - edit.len()`. When a transaction overlaps the
+    /// translated edit, it and any deeper unreachable entries are dropped.
     pub(super) fn rebase_for_ignored_edit(&mut self, edit: &Range<usize>, new_len: usize) {
         let delta = new_len as isize - edit.len() as isize;
-        let shift_offset = |off: usize| -> Option<usize> {
-            if off <= edit.start {
-                Some(off)
-            } else if off >= edit.end {
-                Some((off as isize + delta).max(0) as usize)
-            } else {
-                None
-            }
+        let shift_range = |r: &Range<usize>, by: isize| -> Range<usize> {
+            let s = (r.start as isize + by).max(0) as usize;
+            let e = (r.end as isize + by).max(0) as usize;
+            s..e
         };
-        let rebase_selection = |sel: &CursorSelection| -> Option<CursorSelection> {
-            let mut next = *sel;
-            next.start = shift_offset(sel.start)?;
-            next.end = shift_offset(sel.end)?;
-            Some(next)
-        };
-        let rebase_tx = |tx: &mut UndoTransaction| -> bool {
-            let mut next_changes = Vec::with_capacity(tx.changes.len());
-            for change in &tx.changes {
-                if change.old_range.end <= edit.start && change.new_range.end <= edit.start {
-                    next_changes.push(change.clone());
-                } else if change.old_range.start >= edit.end && change.new_range.start >= edit.end {
-                    next_changes.push(change.shifted(delta));
+        let rebase_selections =
+            |sels: &Option<Vec<CursorSelection>>, at: &Range<usize>| -> Option<Vec<CursorSelection>> {
+                let shift_offset = |off: usize| -> Option<usize> {
+                    if off <= at.start {
+                        Some(off)
+                    } else if off >= at.end {
+                        Some((off as isize + delta).max(0) as usize)
+                    } else {
+                        None
+                    }
+                };
+                sels.as_ref().and_then(|list| {
+                    list.iter()
+                        .map(|sel| {
+                            let mut next = *sel;
+                            next.start = shift_offset(sel.start)?;
+                            next.end = shift_offset(sel.end)?;
+                            Some(next)
+                        })
+                        .collect()
+                })
+            };
+
+        // Walk undo history from newest (current document coords) to oldest.
+        let mut undo_edit = edit.clone();
+        let mut drop_undo_through: Option<usize> = None;
+        for (idx, tx) in self.undo_transactions.iter_mut().enumerate().rev() {
+            let edit_after = undo_edit.clone();
+            let mut next_changes = tx.changes.clone();
+            let mut ok = true;
+            for change in next_changes.iter_mut().rev() {
+                if change.new_range.end <= undo_edit.start {
+                    let change_delta =
+                        change.old_range.len() as isize - change.new_range.len() as isize;
+                    undo_edit = shift_range(&undo_edit, change_delta);
+                } else if change.new_range.start >= undo_edit.end {
+                    *change = change.shifted(delta);
                 } else {
-                    return false;
+                    ok = false;
+                    break;
                 }
             }
-            tx.changes = next_changes;
-            tx.selections_before = tx
-                .selections_before
-                .as_ref()
-                .and_then(|sels| sels.iter().map(rebase_selection).collect());
-            tx.selections_after = tx
-                .selections_after
-                .as_ref()
-                .and_then(|sels| sels.iter().map(rebase_selection).collect());
-            true
-        };
-
-        let mut keep_undo = 0usize;
-        for tx in &mut self.undo_transactions {
-            if !rebase_tx(tx) {
+            if !ok {
+                drop_undo_through = Some(idx);
                 break;
             }
-            keep_undo += 1;
+            tx.changes = next_changes;
+            tx.selections_after = rebase_selections(&tx.selections_after, &edit_after);
+            tx.selections_before = rebase_selections(&tx.selections_before, &undo_edit);
         }
-        if keep_undo < self.undo_transactions.len() {
-            self.undo_transactions.truncate(keep_undo);
-            self.redo_transactions.clear();
-            return;
+        if let Some(idx) = drop_undo_through {
+            self.undo_transactions.drain(0..=idx);
         }
-        // Redo replays from the back of the Vec, so any overlapping entry invalidates the stack.
-        if self.redo_transactions.iter_mut().any(|tx| !rebase_tx(tx)) {
-            self.redo_transactions.clear();
+
+        // Walk redo history from next-to-apply (back of Vec, current document coords) to deepest.
+        let mut redo_edit = edit.clone();
+        let mut drop_redo_through: Option<usize> = None;
+        for (idx, tx) in self.redo_transactions.iter_mut().enumerate().rev() {
+            let edit_before = redo_edit.clone();
+            let mut next_changes = tx.changes.clone();
+            let mut ok = true;
+            for change in next_changes.iter_mut() {
+                if change.old_range.end <= redo_edit.start {
+                    let change_delta =
+                        change.new_range.len() as isize - change.old_range.len() as isize;
+                    redo_edit = shift_range(&redo_edit, change_delta);
+                } else if change.old_range.start >= redo_edit.end {
+                    *change = change.shifted(delta);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                drop_redo_through = Some(idx);
+                break;
+            }
+            tx.changes = next_changes;
+            tx.selections_before = rebase_selections(&tx.selections_before, &edit_before);
+            tx.selections_after = rebase_selections(&tx.selections_after, &redo_edit);
+        }
+        if let Some(idx) = drop_redo_through {
+            self.redo_transactions.drain(0..=idx);
         }
     }
 
