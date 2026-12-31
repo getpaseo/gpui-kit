@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use super::auto_close::AutoClosedPairs;
 use crate::input::change::Change;
 
@@ -346,6 +348,71 @@ impl UndoManager {
         self.ignoring = ignoring;
         if ignoring {
             self.commit_all_transactions();
+        }
+    }
+
+    /// Rebases retained undo and redo transactions across an unrecorded edit so
+    /// subsequent Undo/Redo replays still address the right bytes.
+    ///
+    /// Changes strictly before `edit.start` keep their offsets; changes strictly
+    /// at or after `edit.end` shift by `new_len - edit.len()`. If any transaction
+    /// overlaps `edit`, that transaction and newer entries are truncated (and redo
+    /// history is cleared) instead of corrupting unrelated text on replay.
+    pub(super) fn rebase_for_ignored_edit(&mut self, edit: &Range<usize>, new_len: usize) {
+        let delta = new_len as isize - edit.len() as isize;
+        let shift_offset = |off: usize| -> Option<usize> {
+            if off <= edit.start {
+                Some(off)
+            } else if off >= edit.end {
+                Some((off as isize + delta).max(0) as usize)
+            } else {
+                None
+            }
+        };
+        let rebase_selection = |sel: &CursorSelection| -> Option<CursorSelection> {
+            let mut next = *sel;
+            next.start = shift_offset(sel.start)?;
+            next.end = shift_offset(sel.end)?;
+            Some(next)
+        };
+        let rebase_tx = |tx: &mut UndoTransaction| -> bool {
+            let mut next_changes = Vec::with_capacity(tx.changes.len());
+            for change in &tx.changes {
+                if change.old_range.end <= edit.start && change.new_range.end <= edit.start {
+                    next_changes.push(change.clone());
+                } else if change.old_range.start >= edit.end && change.new_range.start >= edit.end {
+                    next_changes.push(change.shifted(delta));
+                } else {
+                    return false;
+                }
+            }
+            tx.changes = next_changes;
+            tx.selections_before = tx
+                .selections_before
+                .as_ref()
+                .and_then(|sels| sels.iter().map(rebase_selection).collect());
+            tx.selections_after = tx
+                .selections_after
+                .as_ref()
+                .and_then(|sels| sels.iter().map(rebase_selection).collect());
+            true
+        };
+
+        let mut keep_undo = 0usize;
+        for tx in &mut self.undo_transactions {
+            if !rebase_tx(tx) {
+                break;
+            }
+            keep_undo += 1;
+        }
+        if keep_undo < self.undo_transactions.len() {
+            self.undo_transactions.truncate(keep_undo);
+            self.redo_transactions.clear();
+            return;
+        }
+        // Redo replays from the back of the Vec, so any overlapping entry invalidates the stack.
+        if self.redo_transactions.iter_mut().any(|tx| !rebase_tx(tx)) {
+            self.redo_transactions.clear();
         }
     }
 

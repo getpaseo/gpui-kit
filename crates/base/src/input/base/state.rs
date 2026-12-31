@@ -446,6 +446,7 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) inline_tokens: Option<Box<super::inline_tokens::InlineTokenStore>>,
     pub(super) pending_token: Option<super::InlineToken>,
     pub(super) replaying_history: bool,
+    pub(super) rebase_ignored_edits: bool,
     pub(super) validated_token_edit: bool,
     pub(super) document_revision: u64,
     pub(super) token_presentation: super::InlineTokenPresentation,
@@ -995,6 +996,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             inline_tokens: None,
             pending_token: None,
             replaying_history: false,
+            rebase_ignored_edits: false,
             validated_token_edit: false,
             document_revision: 0,
             token_presentation: Default::default(),
@@ -1359,11 +1361,15 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Perform `f` without recording undo history or clearing existing undo entries.
     ///
     /// Commits any open undo transaction before running `f`, matching [`set_value`](Self::set_value)
-    /// and history replay.
+    /// and history replay. Retained undo/redo entries are rebased across edits made inside `f`
+    /// (shifting entries after the edit and dropping any entry overlapped by it).
     pub fn with_undo_ignored<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let was_ignoring = self.undo_manager.is_ignoring();
+        let was_rebasing = self.rebase_ignored_edits;
         self.undo_manager.set_ignoring(true);
+        self.rebase_ignored_edits = true;
         let result = f(self);
+        self.rebase_ignored_edits = was_rebasing;
         self.undo_manager.set_ignoring(was_ignoring);
         result
     }
@@ -3455,6 +3461,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.document_revision = self.document_revision.wrapping_add(1);
         let token_delta = self.edit_tokens(range, new_text.len());
         if self.undo_manager.is_ignoring() {
+            if self.rebase_ignored_edits {
+                self.undo_manager
+                    .rebase_for_ignored_edit(range, new_text.len());
+            }
             return false;
         }
 
